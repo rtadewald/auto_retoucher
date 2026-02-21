@@ -17,6 +17,7 @@ app = FastAPI(title="ROI Detector API", version="0.1.0")
 
 processor = AutoProcessor.from_pretrained(MODEL_ID)
 model = AutoModelForZeroShotObjectDetection.from_pretrained(MODEL_ID).to(DEVICE)
+model.eval()
 sam3 = SAM3SemanticPredictor(
     overrides=dict(conf=0.25, task="segment", mode="predict", model="sam3.pt", half=torch.cuda.is_available())
 )
@@ -29,6 +30,7 @@ async def detect_roi(
     roi_query: str = Form(...),
     threshold: float = Form(0.25),
     text_threshold: float = Form(0.2),
+    max_side: int = Form(960),
 ) -> dict:
     try:
         raw = await image.read()
@@ -37,12 +39,17 @@ async def detect_roi(
         raise HTTPException(status_code=400, detail="Arquivo enviado nao e uma imagem valida.") from exc
 
     w, h = pil.size
+    scale = 1.0
+    if max(w, h) > max_side:
+        scale = max_side / float(max(w, h))
+        pil = pil.resize((int(w * scale), int(h * scale)))
+    ws, hs = pil.size
     text = roi_query.strip().lower()
     if not text.endswith("."):
         text = f"{text}."
 
     inputs = processor(images=pil, text=text, return_tensors="pt").to(DEVICE)
-    with torch.no_grad():
+    with torch.inference_mode():
         outputs = model(**inputs)
 
     result = processor.post_process_grounded_object_detection(
@@ -50,7 +57,7 @@ async def detect_roi(
         inputs.input_ids,
         threshold=threshold,
         text_threshold=text_threshold,
-        target_sizes=[(h, w)],
+        target_sizes=[(hs, ws)],
     )[0]
 
     if len(result["boxes"]) == 0:
@@ -59,7 +66,7 @@ async def detect_roi(
     scores = result["scores"].tolist()
     boxes = result["boxes"].tolist()
     best_idx = max(range(len(scores)), key=lambda i: float(scores[i]))
-    x1, y1, x2, y2 = [int(v) for v in boxes[best_idx]]
+    x1, y1, x2, y2 = [int(v / scale) for v in boxes[best_idx]]
 
     return {
         "found": True,
@@ -141,4 +148,4 @@ async def segment_in_box(
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run("grounding_api:app", host="0.0.0.0", port=8010, reload=True)
+    uvicorn.run("api.grounding_api:app", host="0.0.0.0", port=8010, reload=True)

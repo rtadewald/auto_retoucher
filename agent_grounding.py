@@ -41,6 +41,7 @@ api_url = "http://localhost:8010"
 
 roi_payload = detect_roi(api_url, img_path, "left arm")
 print("ROI:", roi_payload.get("box"))
+
 # if not roi_payload.get("found"):
     # raise RuntimeError("Grounding nao encontrou ROI.")
 
