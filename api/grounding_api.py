@@ -1,9 +1,14 @@
 from io import BytesIO
+import base64
 
+import cv2
+import numpy as np
 import torch
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from PIL import Image, UnidentifiedImageError
 from transformers import AutoModelForZeroShotObjectDetection, AutoProcessor
+from ultralytics.models.sam import SAM3SemanticPredictor
+from ultralytics.utils.plotting import Annotator, colors
 
 MODEL_ID = "IDEA-Research/grounding-dino-base"
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
@@ -12,6 +17,9 @@ app = FastAPI(title="ROI Detector API", version="0.1.0")
 
 processor = AutoProcessor.from_pretrained(MODEL_ID)
 model = AutoModelForZeroShotObjectDetection.from_pretrained(MODEL_ID).to(DEVICE)
+sam3 = SAM3SemanticPredictor(
+    overrides=dict(conf=0.25, task="segment", mode="predict", model="sam3.pt", half=torch.cuda.is_available())
+)
 
 
 
@@ -61,7 +69,76 @@ async def detect_roi(
     }
 
 
+@app.post("/segment-in-box")
+async def segment_in_box(
+    image: UploadFile = File(...),
+    x1: int = Form(...),
+    y1: int = Form(...),
+    x2: int = Form(...),
+    y2: int = Form(...),
+    target_query: str = Form(...),
+) -> dict:
+    try:
+        raw = await image.read()
+        pil = Image.open(BytesIO(raw)).convert("RGB")
+    except (UnidentifiedImageError, OSError) as exc:
+        raise HTTPException(status_code=400, detail="Arquivo enviado nao e uma imagem valida.") from exc
+
+    np_img = np.array(pil)
+    full_bgr = cv2.cvtColor(np_img, cv2.COLOR_RGB2BGR)
+    h, w = full_bgr.shape[:2]
+
+    x1, y1 = max(0, int(x1)), max(0, int(y1))
+    x2, y2 = min(w, int(x2)), min(h, int(y2))
+    if x2 <= x1 or y2 <= y1:
+        raise HTTPException(status_code=422, detail="Box invalida.")
+
+    crop = full_bgr[y1:y2, x1:x2]
+    sam3.set_image(crop)
+    sam3.setup_model()
+    masks, _ = sam3.inference_features(sam3.features, src_shape=crop.shape[:2], text=[target_query])
+
+    full_masks = None
+    crop_mask_png_base64 = None
+    mask_png_base64 = None
+    preview_png_base64 = None
+    if masks is not None:
+        masks_np = masks.cpu().numpy()
+        full_masks = np.zeros((masks_np.shape[0], h, w), dtype=np.uint8)
+        crop_masks = (masks_np > 0.5).astype(np.uint8)
+        full_masks[:, y1:y2, x1:x2] = crop_masks
+
+        crop_union = np.clip(crop_masks.max(axis=0) * 255, 0, 255).astype(np.uint8)
+        ok, crop_mask_buf = cv2.imencode(".png", crop_union)
+        if ok:
+            crop_mask_png_base64 = base64.b64encode(crop_mask_buf.tobytes()).decode("utf-8")
+
+        union_mask = np.clip(full_masks.max(axis=0) * 255, 0, 255).astype(np.uint8)  # aligned to original image
+        ok, mask_buf = cv2.imencode(".png", union_mask)
+        if ok:
+            mask_png_base64 = base64.b64encode(mask_buf.tobytes()).decode("utf-8")
+
+        preview = full_bgr.copy()
+        ann = Annotator(preview, pil=False)
+        ann.masks(full_masks, [colors(i, True) for i in range(len(full_masks))])
+        preview = ann.result()
+        cv2.rectangle(preview, (x1, y1), (x2, y2), (0, 255, 255), 2)
+        ok, preview_buf = cv2.imencode(".png", preview)
+        if ok:
+            preview_png_base64 = base64.b64encode(preview_buf.tobytes()).decode("utf-8")
+
+    return {
+        "found": masks is not None,
+        "target_query": target_query,
+        "box": {"x1": x1, "y1": y1, "x2": x2, "y2": y2},  # from grounding endpoint
+        "mask_count": 0 if full_masks is None else int(full_masks.shape[0]),
+        "crop_mask_png_base64": crop_mask_png_base64,
+        "mask_png_base64": mask_png_base64,
+        "preview_png_base64": preview_png_base64,
+    }
+
+
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run("roi_api:app", host="0.0.0.0", port=8010, reload=True)
+    uvicorn.run("grounding_api:app", host="0.0.0.0", port=8010, reload=True)
