@@ -18,10 +18,22 @@ app = FastAPI(title="ROI Detector API", version="0.1.0")
 processor = AutoProcessor.from_pretrained(MODEL_ID)
 model = AutoModelForZeroShotObjectDetection.from_pretrained(MODEL_ID).to(DEVICE)
 model.eval()
-sam3 = SAM3SemanticPredictor(
-    overrides=dict(conf=0.25, task="segment", mode="predict", model="sam3.pt", half=torch.cuda.is_available())
-)
+sam3 = None
 
+
+def get_sam3():
+    global sam3
+    if sam3 is None:
+        sam3 = SAM3SemanticPredictor(
+            overrides=dict(conf=0.25, task="segment", mode="predict", model="sam3.pt", half=torch.cuda.is_available())
+        )
+    return sam3
+
+
+
+@app.get("/health")
+def health() -> dict:
+    return {"status": "ok", "device": DEVICE, "model": MODEL_ID}
 
 
 @app.post("/detect-roi")
@@ -30,7 +42,7 @@ async def detect_roi(
     roi_query: str = Form(...),
     threshold: float = Form(0.25),
     text_threshold: float = Form(0.2),
-    max_side: int = Form(960),
+    max_side: int = Form(640),
 ) -> dict:
     try:
         raw = await image.read()
@@ -101,9 +113,10 @@ async def segment_in_box(
         raise HTTPException(status_code=422, detail="Box invalida.")
 
     crop = full_bgr[y1:y2, x1:x2]
-    sam3.set_image(crop)
-    sam3.setup_model()
-    masks, _ = sam3.inference_features(sam3.features, src_shape=crop.shape[:2], text=[target_query])
+    sam_model = get_sam3()
+    sam_model.set_image(crop)
+    sam_model.setup_model()
+    masks, _ = sam_model.inference_features(sam_model.features, src_shape=crop.shape[:2], text=[target_query])
 
     full_masks = None
     crop_mask_png_base64 = None
@@ -148,4 +161,4 @@ async def segment_in_box(
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run("api.grounding_api:app", host="0.0.0.0", port=8010, reload=True)
+    uvicorn.run("api.grounding_api:app", host="0.0.0.0", port=8010, reload=False)

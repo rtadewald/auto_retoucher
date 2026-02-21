@@ -10,8 +10,8 @@ def detect_roi(api_url: str, image_path: str, roi_query: str):
         r = requests.post(
             f"{api_url}/detect-roi",
             files={"image": (image_path, f, "image/jpeg")},
-            data={"roi_query": roi_query, "threshold": 0.25},
-            timeout=120,
+            data={"roi_query": roi_query, "threshold": 0.25, "max_side": 640},
+            timeout=300,
         )
     r.raise_for_status()
     return r.json()
@@ -36,8 +36,8 @@ def segment_in_box(api_url: str, image_path: str, box: dict, target_query: str):
 
 
 img_path = "images/img1.jpeg"
-api_url = "http://192.168.0.2:8010"
-api_url = "http://localhost:8010"
+# api_url = "http://192.168.0.2:8010"
+api_url = "http://127.0.0.1:8010"
 
 roi_payload = detect_roi(api_url, img_path, "left arm")
 print("ROI:", roi_payload.get("box"))
